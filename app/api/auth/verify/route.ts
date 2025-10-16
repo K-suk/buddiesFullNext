@@ -1,20 +1,8 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { cookies } from "next/headers"
 import { SignJWT } from "jose"
-
-// Mock database operations - replace with actual Supabase calls
-async function verifyMagicLinkToken(token: string) {
-  // This would query Supabase to verify the token and get user info
-  console.log("[v0] Verifying token:", token)
-
-  // Mock user data - replace with actual database query
-  return {
-    id: "user-123",
-    email: "student@ubc.ca",
-    emailVerified: true,
-    hasProfile: false,
-  }
-}
+import { createHash } from "crypto"
+import { prisma } from "@/lib/prisma"
 
 async function createSession(userId: string) {
   const secret = new TextEncoder().encode(process.env.JWT_SECRET || "fallback-secret")
@@ -26,6 +14,55 @@ async function createSession(userId: string) {
     .sign(secret)
 
   return token
+}
+
+function hashToken(token: string) {
+  return createHash("sha256").update(token).digest("hex")
+}
+
+async function verifyMagicLinkToken(rawToken: string) {
+  const hashedToken = hashToken(rawToken)
+
+  const verificationToken = await prisma.verificationToken.findUnique({
+    where: { token: hashedToken },
+  })
+
+  if (!verificationToken) {
+    return null
+  }
+
+  if (verificationToken.expires < new Date()) {
+    await prisma.verificationToken.delete({ where: { token: hashedToken } })
+    return null
+  }
+
+  const user = await prisma.user.upsert({
+    where: { email: verificationToken.identifier },
+    update: {
+      emailVerified: new Date(),
+      lastLogin: new Date(),
+    },
+    create: {
+      email: verificationToken.identifier,
+      emailVerified: new Date(),
+      lastLogin: new Date(),
+    },
+  })
+
+  await prisma.verificationToken.delete({ where: { token: hashedToken } })
+
+  const profile = await prisma.profile.findUnique({
+    where: { userId: user.id },
+    select: {
+      profileComplete: true,
+    },
+  })
+
+  return {
+    id: user.id,
+    email: user.email,
+    hasProfile: profile?.profileComplete ?? false,
+  }
 }
 
 export async function POST(request: NextRequest) {

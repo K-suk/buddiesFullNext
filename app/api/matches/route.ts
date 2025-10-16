@@ -1,86 +1,101 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { cookies } from "next/headers"
-import { jwtVerify } from "jose"
-
-async function getUserFromSession(sessionToken: string) {
-  try {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || "fallback-secret")
-    const { payload } = await jwtVerify(sessionToken, secret)
-    return payload.userId as string
-  } catch {
-    return null
-  }
-}
-
-async function getUserMatches(userId: string) {
-  // This would query the matches table in Supabase
-  console.log("[v0] Fetching matches for user:", userId)
-
-  // Mock data - replace with actual Supabase query
-  return [
-    {
-      id: "match-1",
-      category: "coffee",
-      partner: {
-        id: "user-2",
-        displayName: "Alex S.",
-        yearOfStudy: 3,
-        faculty: "Applied Science",
-      },
-      lastMessage: {
-        content: "Hey! Would you like to meet at the Starbucks in the SUB?",
-        timestamp: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
-        isFromMe: false,
-      },
-      messageCount: {
-        mine: 3,
-        theirs: 4,
-      },
-      createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
-      status: "active",
-    },
-    {
-      id: "match-2",
-      category: "gym",
-      partner: {
-        id: "user-3",
-        displayName: "Jordan M.",
-        yearOfStudy: 2,
-        faculty: "Science",
-      },
-      lastMessage: {
-        content: "Perfect! See you at the ARC tomorrow at 6pm",
-        timestamp: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-        isFromMe: true,
-      },
-      messageCount: {
-        mine: 8,
-        theirs: 7,
-      },
-      createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString(),
-      status: "active",
-    },
-  ]
-}
+import { prisma } from "@/lib/prisma"
+import { getUserIdOrThrow } from "@/lib/auth-helpers"
 
 export async function GET(request: NextRequest) {
   try {
-    const cookieStore = await cookies()
-    const sessionToken = cookieStore.get("session")?.value
+    const userId = await getUserIdOrThrow()
 
-    if (!sessionToken) {
-      return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
-    }
+    const matches = await prisma.match.findMany({
+      where: {
+        OR: [{ user1Id: userId }, { user2Id: userId }],
+      },
+      include: {
+        user1: {
+          select: {
+            id: true,
+            profile: true,
+          },
+        },
+        user2: {
+          select: {
+            id: true,
+            profile: true,
+          },
+        },
+        messages: {
+          orderBy: { createdAt: "desc" },
+          take: 1,
+          select: {
+            id: true,
+            content: true,
+            createdAt: true,
+            senderId: true,
+          },
+        },
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+    })
 
-    const userId = await getUserFromSession(sessionToken)
-    if (!userId) {
-      return NextResponse.json({ error: "Invalid session" }, { status: 401 })
-    }
+    const matchIds = matches.map((match) => match.id)
 
-    const matches = await getUserMatches(userId)
+    const messageCounts = matchIds.length
+      ? await prisma.message.groupBy({
+          by: ["matchId", "senderId"],
+          where: {
+            matchId: { in: matchIds },
+          },
+          _count: {
+            _all: true,
+          },
+        })
+      : []
+
+    const formattedMatches = matches.map((match) => {
+      const partner =
+        match.user1Id === userId
+          ? { id: match.user2.id, profile: match.user2.profile }
+          : { id: match.user1.id, profile: match.user1.profile }
+
+      const lastMessage = match.messages[0]
+        ? {
+            content: match.messages[0].content,
+            timestamp: match.messages[0].createdAt.toISOString(),
+            isFromMe: match.messages[0].senderId === userId,
+          }
+        : undefined
+
+      const partnerCount = messageCounts.find(
+        (count) => count.matchId === match.id && count.senderId === partner.id,
+      )?._count._all
+
+      const myCount = messageCounts.find(
+        (count) => count.matchId === match.id && count.senderId === userId,
+      )?._count._all
+
+      return {
+        id: match.id,
+        category: match.category,
+        partner: {
+          id: partner.id,
+          displayName: partner.profile?.displayName || "UBC Student",
+          yearOfStudy: partner.profile?.yearOfStudy || 1,
+          faculty: partner.profile?.faculty || "Unknown",
+        },
+        lastMessage,
+        messageCount: {
+          mine: myCount ?? 0,
+          theirs: partnerCount ?? 0,
+        },
+        createdAt: match.createdAt.toISOString(),
+        status: match.status as "active" | "completed",
+      }
+    })
 
     return NextResponse.json({
-      matches,
+      matches: formattedMatches,
     })
   } catch (error) {
     console.error("[v0] Get matches error:", error)

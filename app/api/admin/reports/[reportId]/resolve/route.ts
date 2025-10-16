@@ -1,59 +1,41 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { cookies } from "next/headers"
-import { jwtVerify } from "jose"
+import { prisma } from "@/lib/prisma"
+import { getCurrentUser } from "@/lib/auth-helpers"
 
-async function getUserFromSession(sessionToken: string) {
-  try {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || "fallback-secret")
-    const { payload } = await jwtVerify(sessionToken, secret)
-    return payload.userId as string
-  } catch {
-    return null
+function isAdminEmail(email?: string | null) {
+  if (!email) return false
+
+  const adminEmails = (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean)
+
+  if (adminEmails.length === 0) {
+    return process.env.NODE_ENV !== "production"
   }
-}
 
-async function isAdmin(userId: string) {
-  console.log("[v0] Checking admin status for user:", userId)
-  return true
-}
-
-async function resolveReport(reportId: string, adminId: string, action: string, resolution: string) {
-  // This would update the report in Supabase and potentially take action on the user
-  console.log("[v0] Resolving report:", { reportId, adminId, action, resolution })
-
-  // Update report status
-  // If action is 'ban', also update user status
-  // Create audit log entry
-
-  return {
-    success: true,
-    reportId,
-    action,
-    resolvedAt: new Date().toISOString(),
-  }
+  return adminEmails.includes(email.toLowerCase())
 }
 
 interface RouteParams {
-  params: Promise<{ reportId: string }>
+  params: { reportId: string }
 }
 
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
-    const { reportId } = await params
-    const cookieStore = await cookies()
-    const sessionToken = cookieStore.get("session")?.value
+    const { reportId } = params
 
-    if (!sessionToken) {
+    if (!reportId) {
+      return NextResponse.json({ error: "Report ID is required" }, { status: 400 })
+    }
+
+    const sessionUser = await getCurrentUser()
+
+    if (!sessionUser?.id) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
     }
 
-    const userId = await getUserFromSession(sessionToken)
-    if (!userId) {
-      return NextResponse.json({ error: "Invalid session" }, { status: 401 })
-    }
-
-    const adminStatus = await isAdmin(userId)
-    if (!adminStatus) {
+    if (!isAdminEmail(sessionUser.email)) {
       return NextResponse.json({ error: "Admin access required" }, { status: 403 })
     }
 
@@ -63,11 +45,25 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: "Invalid action" }, { status: 400 })
     }
 
-    const result = await resolveReport(reportId, userId, action, resolution || "")
+    const updatedReport = await prisma.report.update({
+      where: { id: reportId },
+      data: {
+        status: "resolved",
+        reviewedAt: new Date(),
+        reviewedBy: sessionUser.id,
+        resolution: resolution?.trim() || null,
+      },
+    })
 
     return NextResponse.json({
       message: "Report resolved successfully",
-      result,
+      result: {
+        success: true,
+        reportId: updatedReport.id,
+        action,
+        resolvedAt: updatedReport.reviewedAt?.toISOString(),
+        resolution: updatedReport.resolution ?? undefined,
+      },
     })
   } catch (error) {
     console.error("[v0] Resolve report error:", error)
