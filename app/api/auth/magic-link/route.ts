@@ -1,12 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { randomBytes } from "crypto"
-
-// Mock database operations - replace with actual Supabase calls
-async function createMagicLink(email: string, token: string) {
-  // This would be a Supabase query to update the user's magic link token
-  console.log("[v0] Creating magic link for:", email, "with token:", token)
-  return true
-}
+import { randomBytes, createHash } from "crypto"
+import { prisma } from "@/lib/prisma"
 
 async function sendMagicLinkEmail(email: string, token: string) {
   // This would integrate with an email service
@@ -15,6 +9,36 @@ async function sendMagicLinkEmail(email: string, token: string) {
 
   // In production, send actual email here
   return true
+}
+
+function hashToken(token: string) {
+  return createHash("sha256").update(token).digest("hex")
+}
+
+async function createMagicLink(email: string, token: string, expiresAt: Date) {
+  const hashedToken = hashToken(token)
+
+  await prisma.$transaction(async (tx) => {
+    await tx.user.upsert({
+      where: { email },
+      update: {},
+      create: {
+        email,
+      },
+    })
+
+    await tx.verificationToken.deleteMany({
+      where: { identifier: email },
+    })
+
+    await tx.verificationToken.create({
+      data: {
+        identifier: email,
+        token: hashedToken,
+        expires: expiresAt,
+      },
+    })
+  })
 }
 
 export async function POST(request: NextRequest) {
@@ -31,7 +55,7 @@ export async function POST(request: NextRequest) {
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000) // 15 minutes
 
     // Store token in database
-    await createMagicLink(email, token)
+    await createMagicLink(email, token, expiresAt)
 
     // Send email
     await sendMagicLinkEmail(email, token)

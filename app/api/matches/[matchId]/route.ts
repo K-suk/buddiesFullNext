@@ -1,71 +1,81 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { cookies } from "next/headers"
-import { jwtVerify } from "jose"
-
-async function getUserFromSession(sessionToken: string) {
-  try {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || "fallback-secret")
-    const { payload } = await jwtVerify(sessionToken, secret)
-    return payload.userId as string
-  } catch {
-    return null
-  }
-}
-
-async function getMatch(matchId: string, userId: string) {
-  // This would query the matches table in Supabase
-  console.log("[v0] Fetching match:", matchId, "for user:", userId)
-
-  // Mock data - replace with actual Supabase query
-  return {
-    id: matchId,
-    category: "coffee",
-    partner: {
-      id: "user-2",
-      displayName: "Alex S.",
-      yearOfStudy: 3,
-      faculty: "Applied Science",
-    },
-    conversationStarters: [
-      "What's your favorite study spot on campus?",
-      "Have you tried the new coffee shop on Main Mall?",
-      "What's the most interesting course you're taking this semester?",
-    ],
-    messageCount: {
-      mine: 3,
-      theirs: 4,
-    },
-    status: "active",
-  }
-}
+import { prisma } from "@/lib/prisma"
+import { getUserIdOrThrow } from "@/lib/auth-helpers"
 
 interface RouteParams {
-  params: Promise<{ matchId: string }>
+  params: { matchId: string }
 }
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
-    const { matchId } = await params
-    const cookieStore = await cookies()
-    const sessionToken = cookieStore.get("session")?.value
+    const { matchId } = params
+    const userId = await getUserIdOrThrow()
 
-    if (!sessionToken) {
-      return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
-    }
-
-    const userId = await getUserFromSession(sessionToken)
-    if (!userId) {
-      return NextResponse.json({ error: "Invalid session" }, { status: 401 })
-    }
-
-    const match = await getMatch(matchId, userId)
+    const match = await prisma.match.findFirst({
+      where: {
+        id: matchId,
+        OR: [{ user1Id: userId }, { user2Id: userId }],
+      },
+      include: {
+        user1: {
+          select: {
+            id: true,
+            profile: true,
+          },
+        },
+        user2: {
+          select: {
+            id: true,
+            profile: true,
+          },
+        },
+        messages: {
+          select: {
+            id: true,
+            senderId: true,
+          },
+        },
+      },
+    })
 
     if (!match) {
       return NextResponse.json({ error: "Match not found" }, { status: 404 })
     }
 
+    const partner =
+      match.user1Id === userId
+        ? { id: match.user2.id, profile: match.user2.profile }
+        : { id: match.user1.id, profile: match.user1.profile }
+
+    const { mine, theirs } = match.messages.reduce(
+      (acc, message) => {
+        if (message.senderId === userId) {
+          acc.mine += 1
+        } else {
+          acc.theirs += 1
+        }
+        return acc
+      },
+      { mine: 0, theirs: 0 },
+    )
+
     return NextResponse.json({
-      match,
+      match: {
+        id: match.id,
+        category: match.category,
+        partner: {
+          id: partner.id,
+          displayName: partner.profile?.displayName || "UBC Student",
+          yearOfStudy: partner.profile?.yearOfStudy || 1,
+          faculty: partner.profile?.faculty || "Unknown",
+        },
+        conversationStarters: match.conversationStarters,
+        messageCount: {
+          mine,
+          theirs,
+        },
+        status: match.status as "active" | "completed",
+      },
     })
   } catch (error) {
     console.error("[v0] Get match error:", error)

@@ -1,63 +1,84 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { cookies } from "next/headers"
-import { jwtVerify } from "jose"
+import { prisma } from "@/lib/prisma"
+import { getCurrentUser } from "@/lib/auth-helpers"
 
-async function getUserFromSession(sessionToken: string) {
-  try {
-    const secret = new TextEncoder().encode(process.env.JWT_SECRET || "fallback-secret")
-    const { payload } = await jwtVerify(sessionToken, secret)
-    return payload.userId as string
-  } catch {
-    return null
+function isAdminEmail(email?: string | null) {
+  if (!email) return false
+
+  const adminEmails = (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean)
+
+  if (adminEmails.length === 0) {
+    return process.env.NODE_ENV !== "production"
   }
-}
 
-async function isAdmin(userId: string) {
-  // This would check if the user has admin privileges
-  console.log("[v0] Checking admin status for user:", userId)
-  return true // For demo purposes, assume user is admin
-}
-
-async function getAdminStats() {
-  // This would query various tables in Supabase for statistics
-  console.log("[v0] Fetching admin statistics")
-
-  // Mock data - replace with actual database queries
-  return {
-    totalUsers: 1247,
-    activeUsers: 892,
-    totalMatches: 3456,
-    pendingReports: 3,
-    resolvedReports: 12,
-    totalMessages: 8934,
-    dailySignups: 23,
-    matchSuccessRate: 78,
-  }
+  return adminEmails.includes(email.toLowerCase())
 }
 
 export async function GET(request: NextRequest) {
   try {
-    const cookieStore = await cookies()
-    const sessionToken = cookieStore.get("session")?.value
+    const sessionUser = await getCurrentUser()
 
-    if (!sessionToken) {
+    if (!sessionUser?.id) {
       return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
     }
 
-    const userId = await getUserFromSession(sessionToken)
-    if (!userId) {
-      return NextResponse.json({ error: "Invalid session" }, { status: 401 })
-    }
-
-    const adminStatus = await isAdmin(userId)
-    if (!adminStatus) {
+    if (!isAdminEmail(sessionUser.email)) {
       return NextResponse.json({ error: "Admin access required" }, { status: 403 })
     }
 
-    const stats = await getAdminStats()
+    const startOfToday = new Date()
+    startOfToday.setHours(0, 0, 0, 0)
+
+    const sevenDaysAgo = new Date()
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
+
+    const [totalUsers, activeUsers, totalMatches, completedMatches, pendingReports, resolvedReports, totalMessages, dailySignups] =
+      await Promise.all([
+        prisma.user.count(),
+        prisma.user.count({
+          where: {
+            lastLogin: {
+              gte: sevenDaysAgo,
+            },
+          },
+        }),
+        prisma.match.count(),
+        prisma.match.count({
+          where: { status: "completed" },
+        }),
+        prisma.report.count({
+          where: { status: "pending" },
+        }),
+        prisma.report.count({
+          where: { status: "resolved" },
+        }),
+        prisma.message.count(),
+        prisma.user.count({
+          where: {
+            createdAt: {
+              gte: startOfToday,
+            },
+          },
+        }),
+      ])
+
+    const matchSuccessRate =
+      totalMatches === 0 ? 0 : Math.round((completedMatches / totalMatches) * 100)
 
     return NextResponse.json({
-      stats,
+      stats: {
+        totalUsers,
+        activeUsers,
+        totalMatches,
+        pendingReports,
+        resolvedReports,
+        totalMessages,
+        dailySignups,
+        matchSuccessRate,
+      },
     })
   } catch (error) {
     console.error("[v0] Admin stats error:", error)
